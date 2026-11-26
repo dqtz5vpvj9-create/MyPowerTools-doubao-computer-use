@@ -14,6 +14,7 @@ public sealed class DoubaoAgentModule : IMptModule
         new("mcp", "MCP Server", "http://127.0.0.1:38080", "/sse", true, false)
     ];
 
+    private readonly object _logGate = new();
     private readonly HttpClient _httpClient;
     private readonly bool _ownsHttpClient;
     private ModuleContext? _context;
@@ -248,8 +249,25 @@ public sealed class DoubaoAgentModule : IMptModule
             }).ToArray<JsonNode?>())
         };
 
-        File.AppendAllText(Path.Combine(Context.LogDirectory, "doubao-agent.log"), $"{DateTimeOffset.UtcNow:O} self-test completed{Environment.NewLine}");
+        AppendModuleLog("self-test completed");
         return Succeeded(request, payload.ToJsonString());
+    }
+
+    private void AppendModuleLog(string message)
+    {
+        const long maxLogBytes = 4L * 1024 * 1024;
+        var logPath = Path.Combine(Context.LogDirectory, "doubao-agent.log");
+        lock (_logGate)
+        {
+            Directory.CreateDirectory(Context.LogDirectory);
+            var current = new FileInfo(logPath);
+            if (current.Exists && current.Length >= maxLogBytes)
+            {
+                File.Move(logPath, logPath + ".1", overwrite: true);
+            }
+
+            File.AppendAllText(logPath, $"{DateTimeOffset.UtcNow:O} {message}{Environment.NewLine}");
+        }
     }
 
     private CommandExecutionResult LogsSummary(CommandRequest request)

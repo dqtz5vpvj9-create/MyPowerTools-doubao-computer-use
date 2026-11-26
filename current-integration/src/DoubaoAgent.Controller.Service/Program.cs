@@ -55,8 +55,8 @@ try
     {
         try
         {
-            RefreshStatus(controller, state, runtimeRoot, secretFilePath);
-            WatchOwnedProcesses(controller, state, runtimeRoot, secretFilePath);
+            await RefreshStatusAsync(controller, state, runtimeRoot, secretFilePath, cts.Token);
+            await WatchOwnedProcessesAsync(controller, state, runtimeRoot, secretFilePath, cts.Token);
         }
         catch (OperationCanceledException) when (cts.Token.IsCancellationRequested)
         {
@@ -68,12 +68,17 @@ try
             try { Console.Error.WriteLine($"DoubaoAgent.Controller.Service cycle error: {ex.Message}"); } catch { }
         }
 
-        var heartbeat = $"heartbeat pid={pid} ts={DateTimeOffset.UtcNow:O}";
-        Console.WriteLine(heartbeat);
-        if (!string.IsNullOrEmpty(heartbeatFile))
+        if (!string.IsNullOrWhiteSpace(heartbeatFile))
         {
-            try { await File.AppendAllTextAsync(heartbeatFile, heartbeat + Environment.NewLine, cts.Token); }
-            catch { /* heartbeat file is best-effort */ }
+            var heartbeat = $"heartbeat pid={pid} ts={DateTimeOffset.UtcNow:O}";
+            try
+            {
+                await WriteHeartbeatAsync(heartbeatFile, heartbeat, cts.Token);
+            }
+            catch when (!cts.Token.IsCancellationRequested)
+            {
+                // Heartbeat file is best-effort.
+            }
         }
 
         try
@@ -99,14 +104,24 @@ return 0;
 // Refresh the cached status snapshot by fanning out the health probes that the Surface's
 // RefreshCoreAsync ran inline. Each probe has a short timeout; failures mark a service offline.
 // ---------------------------------------------------------------------------
-static void RefreshStatus(DoubaoSecureRuntimeController controller, ControllerState state, string? runtimeRoot, string? secretFilePath)
+static async Task RefreshStatusAsync(
+    DoubaoSecureRuntimeController controller,
+    ControllerState state,
+    string? runtimeRoot,
+    string? secretFilePath,
+    CancellationToken cancellationToken)
 {
     var root = ResolveRuntimeRoot(runtimeRoot);
-    var security = controller.InspectAsync(root, CancellationToken.None).GetAwaiter().GetResult();
+    var security = await controller.InspectAsync(root, cancellationToken);
 
-    var tool = ProbeJson("http://127.0.0.1:38102/config");
-    var planner = ProbeJson("http://127.0.0.1:38189/health");
-    var mcp = ProbeTcp("127.0.0.1", 38080);
+    var toolTask = ProbeJsonAsync("http://127.0.0.1:38102/config", cancellationToken);
+    var plannerTask = ProbeJsonAsync("http://127.0.0.1:38189/health", cancellationToken);
+    var mcpTask = ProbeTcpAsync("127.0.0.1", 38080, cancellationToken);
+    await Task.WhenAll(toolTask, plannerTask, mcpTask);
+
+    var tool = await toolTask;
+    var planner = await plannerTask;
+    var mcp = await mcpTask;
 
     state.UpdateSnapshot(new ControllerSnapshot(
         Environment.ProcessId,
@@ -127,10 +142,15 @@ static void RefreshStatus(DoubaoSecureRuntimeController controller, ControllerSt
 // secure chain (the controller's StartAsync re-checks for free ports and re-launches). This
 // is the recovery path that did not exist when supervision lived in the Surface.
 // ---------------------------------------------------------------------------
-static void WatchOwnedProcesses(DoubaoSecureRuntimeController controller, ControllerState state, string? runtimeRoot, string? secretFilePath)
+static async Task WatchOwnedProcessesAsync(
+    DoubaoSecureRuntimeController controller,
+    ControllerState state,
+    string? runtimeRoot,
+    string? secretFilePath,
+    CancellationToken cancellationToken)
 {
     var root = ResolveRuntimeRoot(runtimeRoot);
-    var security = controller.InspectAsync(root, CancellationToken.None).GetAwaiter().GetResult();
+    var security = await controller.InspectAsync(root, cancellationToken);
     if (!security.IsSafe || security.OwnedProcesses is null || security.OwnedProcesses.Count == 0)
     {
         return; // nothing owned, nothing to watch
@@ -162,10 +182,14 @@ static void WatchOwnedProcesses(DoubaoSecureRuntimeController controller, Contro
 
     try
     {
-        Console.WriteLine($"DoubaoAgent.Controller.Service watchdog: restarting secure chain after owned process exit.");
-        var stopResult = controller.StopAsync(root, CancellationToken.None).GetAwaiter().GetResult();
-        var startResult = controller.StartAsync(root, secret, CancellationToken.None).GetAwaiter().GetResult();
+        Console.WriteLine("DoubaoAgent.Controller.Service watchdog: restarting secure chain after owned process exit.");
+        _ = await controller.StopAsync(root, cancellationToken);
+        var startResult = await controller.StartAsync(root, secret, cancellationToken);
         state.RecordRestartAttempt(startResult.Success, startResult.Message);
+    }
+    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+    {
+        throw;
     }
     catch (Exception ex)
     {
@@ -205,10 +229,10 @@ static async Task ServeControlPipe(
                 {
                     "ping" => new { pong = true },
                     "state" or "get_state" => state.CurrentSnapshot,
-                    "inspect" => HandleInspect(controller, runtimeRoot),
-                    "start" => HandleStart(controller, state, runtimeRoot, secretFilePath, request),
-                    "stop" => HandleStop(controller, state, runtimeRoot, request),
-                    "restart" => HandleRestart(controller, state, runtimeRoot, secretFilePath, request),
+                    "inspect" => await HandleInspectAsync(controller, runtimeRoot, cancellationToken),
+                    "start" => await HandleStartAsync(controller, state, runtimeRoot, secretFilePath, request, cancellationToken),
+                    "stop" => await HandleStopAsync(controller, state, runtimeRoot, request, cancellationToken),
+                    "restart" => await HandleRestartAsync(controller, state, runtimeRoot, secretFilePath, request, cancellationToken),
                     _ => null
                 };
 
@@ -238,10 +262,13 @@ static async Task ServeControlPipe(
     }
 }
 
-static object HandleInspect(DoubaoSecureRuntimeController controller, string? runtimeRoot)
+static async Task<object> HandleInspectAsync(
+    DoubaoSecureRuntimeController controller,
+    string? runtimeRoot,
+    CancellationToken cancellationToken)
 {
     var root = ResolveRuntimeRoot(runtimeRoot);
-    var security = controller.InspectAsync(root, CancellationToken.None).GetAwaiter().GetResult();
+    var security = await controller.InspectAsync(root, cancellationToken);
     return new
     {
         inspectionAvailable = security.InspectionAvailable,
@@ -252,7 +279,13 @@ static object HandleInspect(DoubaoSecureRuntimeController controller, string? ru
     };
 }
 
-static object HandleStart(DoubaoSecureRuntimeController controller, ControllerState state, string? runtimeRoot, string? secretFilePath, JsonDocument request)
+static async Task<object> HandleStartAsync(
+    DoubaoSecureRuntimeController controller,
+    ControllerState state,
+    string? runtimeRoot,
+    string? secretFilePath,
+    JsonDocument request,
+    CancellationToken cancellationToken)
 {
     var root = ResolveRuntimeRoot(runtimeRoot, request);
     var secret = ResolveSecretFilePath(secretFilePath, request);
@@ -261,21 +294,32 @@ static object HandleStart(DoubaoSecureRuntimeController controller, ControllerSt
         return new { success = false, message = "Secret file path is not configured.", technicalDetails = "no-secret-file" };
     }
 
-    var result = controller.StartAsync(root, secret, CancellationToken.None).GetAwaiter().GetResult();
+    var result = await controller.StartAsync(root, secret, cancellationToken);
     return new { success = result.Success, message = result.Message, technicalDetails = result.TechnicalDetails };
 }
 
-static object HandleStop(DoubaoSecureRuntimeController controller, ControllerState state, string? runtimeRoot, JsonDocument request)
+static async Task<object> HandleStopAsync(
+    DoubaoSecureRuntimeController controller,
+    ControllerState state,
+    string? runtimeRoot,
+    JsonDocument request,
+    CancellationToken cancellationToken)
 {
     var root = ResolveRuntimeRoot(runtimeRoot, request);
-    var result = controller.StopAsync(root, CancellationToken.None).GetAwaiter().GetResult();
+    var result = await controller.StopAsync(root, cancellationToken);
     return new { success = result.Success, message = result.Message, technicalDetails = result.TechnicalDetails };
 }
 
-static object HandleRestart(DoubaoSecureRuntimeController controller, ControllerState state, string? runtimeRoot, string? secretFilePath, JsonDocument request)
+static async Task<object> HandleRestartAsync(
+    DoubaoSecureRuntimeController controller,
+    ControllerState state,
+    string? runtimeRoot,
+    string? secretFilePath,
+    JsonDocument request,
+    CancellationToken cancellationToken)
 {
     var root = ResolveRuntimeRoot(runtimeRoot, request);
-    var stopResult = controller.StopAsync(root, CancellationToken.None).GetAwaiter().GetResult();
+    var stopResult = await controller.StopAsync(root, cancellationToken);
     if (!stopResult.Success)
     {
         return new { success = false, message = stopResult.Message, technicalDetails = stopResult.TechnicalDetails };
@@ -287,21 +331,41 @@ static object HandleRestart(DoubaoSecureRuntimeController controller, Controller
         return new { success = false, message = "Secret file path is not configured.", technicalDetails = "no-secret-file" };
     }
 
-    var startResult = controller.StartAsync(root, secret, CancellationToken.None).GetAwaiter().GetResult();
+    var startResult = await controller.StartAsync(root, secret, cancellationToken);
     return new { success = startResult.Success, message = startResult.Message, technicalDetails = startResult.TechnicalDetails };
+}
+
+static async Task WriteHeartbeatAsync(string path, string line, CancellationToken cancellationToken)
+{
+    var parent = Path.GetDirectoryName(path);
+    if (!string.IsNullOrWhiteSpace(parent))
+    {
+        Directory.CreateDirectory(parent);
+    }
+
+    var temporary = $"{path}.{Environment.ProcessId}.tmp";
+    await File.WriteAllTextAsync(temporary, line + Environment.NewLine, cancellationToken);
+    File.Move(temporary, path, overwrite: true);
 }
 
 // ---------------------------------------------------------------------------
 // Health probes (mirrors DoubaoAgentToolService.ProbeJsonAsync / ProbeTcpAsync with 2s timeout).
 // ---------------------------------------------------------------------------
-static ProbeResult ProbeJson(string uri)
+static async Task<ProbeResult> ProbeJsonAsync(string uri, CancellationToken cancellationToken)
 {
     try
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
-        using var response = client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cts.Token).GetAwaiter().GetResult();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(2));
+        using var response = await ProbeHttp.Client.GetAsync(
+            uri,
+            HttpCompletionOption.ResponseHeadersRead,
+            timeout.Token);
         return new ProbeResult(response.IsSuccessStatusCode, (int)response.StatusCode);
+    }
+    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+    {
+        throw;
     }
     catch
     {
@@ -309,14 +373,19 @@ static ProbeResult ProbeJson(string uri)
     }
 }
 
-static bool ProbeTcp(string host, int port)
+static async Task<bool> ProbeTcpAsync(string host, int port, CancellationToken cancellationToken)
 {
     try
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(2));
         using var client = new TcpClient();
-        client.ConnectAsync(host, port, cts.Token).GetAwaiter().GetResult();
+        await client.ConnectAsync(host, port, timeout.Token);
         return client.Connected;
+    }
+    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+    {
+        throw;
     }
     catch
     {
@@ -448,6 +517,21 @@ static string? GetOption(string[] args, string name)
 // ---------------------------------------------------------------------------
 // Records
 // ---------------------------------------------------------------------------
+static class ProbeHttp
+{
+    public static readonly HttpClient Client = new(new SocketsHttpHandler
+    {
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+        AllowAutoRedirect = false,
+        UseCookies = false,
+        UseProxy = false,
+        ConnectTimeout = TimeSpan.FromSeconds(2)
+    })
+    {
+        Timeout = Timeout.InfiniteTimeSpan
+    };
+}
+
 sealed record ProbeResult(bool Online, int StatusCode);
 
 sealed record ListenerInfo(string Address, int Port, int ProcessId, bool IsLoopback);
