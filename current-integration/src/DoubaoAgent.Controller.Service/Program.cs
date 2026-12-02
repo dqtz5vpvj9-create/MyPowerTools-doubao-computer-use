@@ -28,7 +28,7 @@ var pipeName = GetOption(args, "--pipe") ?? "mypowertools.doubao-agent.controlle
 var heartbeatFile = GetOption(args, "--heartbeat-file");
 var runtimeRoot = GetOption(args, "--runtime-root");
 var secretFilePath = GetOption(args, "--secret-file");
-var probeIntervalMs = int.TryParse(GetOption(args, "--probe-interval-ms"), out var pi) ? pi : 3000;
+var probeIntervalMs = int.TryParse(GetOption(args, "--probe-interval-ms"), out var pi) && pi > 0 ? pi : 3000;
 
 using var cts = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) =>
@@ -36,7 +36,8 @@ Console.CancelKeyPress += (_, e) =>
     e.Cancel = true;
     cts.Cancel();
 };
-AppDomain.CurrentDomain.ProcessExit += (_, _) => cts.Cancel();
+void OnExit(object? sender, EventArgs e) => cts.Cancel();
+AppDomain.CurrentDomain.ProcessExit += OnExit;
 
 var pid = Environment.ProcessId;
 Console.WriteLine($"DoubaoAgent.Controller.Service starting pid={pid} pipe={pipeName}");
@@ -44,8 +45,8 @@ Console.WriteLine($"DoubaoAgent.Controller.Service starting pid={pid} pipe={pipe
 var controller = new DoubaoSecureRuntimeController();
 var state = new ControllerState();
 
-var pipeCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
-_ = Task.Run(() => ServeControlPipe(pipeName, controller, state, runtimeRoot, secretFilePath, pipeCts.Token));
+using var runtimeGate = new SemaphoreSlim(1, 1);
+var pipeTask = Task.Run(() => ServeControlPipe(pipeName, controller, state, runtimeRoot, secretFilePath, runtimeGate, cts.Token));
 
 // Probe + watchdog loop: refresh the cached status snapshot periodically so the Surface reads
 // a fresh value with no blocking wait. A crashed owned child is restarted within backoff.
@@ -55,8 +56,13 @@ try
     {
         try
         {
-            await RefreshStatusAsync(controller, state, runtimeRoot, secretFilePath, cts.Token);
-            await WatchOwnedProcessesAsync(controller, state, runtimeRoot, secretFilePath, cts.Token);
+            await runtimeGate.WaitAsync(cts.Token);
+            try
+            {
+                await RefreshStatusAsync(controller, state, runtimeRoot, secretFilePath, cts.Token);
+                await WatchOwnedProcessesAsync(controller, state, runtimeRoot, secretFilePath, cts.Token);
+            }
+            finally { runtimeGate.Release(); }
         }
         catch (OperationCanceledException) when (cts.Token.IsCancellationRequested)
         {
@@ -97,6 +103,9 @@ catch (OperationCanceledException)
 }
 
 Console.WriteLine($"DoubaoAgent.Controller.Service stopping pid={pid}");
+AppDomain.CurrentDomain.ProcessExit -= OnExit;
+cts.Cancel();
+await pipeTask;
 controller.Dispose();
 return 0;
 
@@ -151,13 +160,13 @@ static async Task WatchOwnedProcessesAsync(
 {
     var root = ResolveRuntimeRoot(runtimeRoot);
     var security = await controller.InspectAsync(root, cancellationToken);
-    if (!security.IsSafe || security.OwnedProcesses is null || security.OwnedProcesses.Count == 0)
+    var hasRecords = security.OwnedProcesses is { Count: > 0 };
+    if (!security.IsSafe || (!hasRecords && !state.RecoveryPending))
     {
         return; // nothing owned, nothing to watch
     }
 
-    var anyExited = security.OwnedProcesses.Any(p => !p.IsValidated);
-    if (!anyExited)
+    if (hasRecords && security.OwnedProcesses!.All(p => p.IsValidated) && !state.RecoveryPending)
     {
         state.ClearRestartBackoff();
         return;
@@ -183,7 +192,15 @@ static async Task WatchOwnedProcessesAsync(
     try
     {
         Console.WriteLine("DoubaoAgent.Controller.Service watchdog: restarting secure chain after owned process exit.");
-        _ = await controller.StopAsync(root, cancellationToken);
+        if (hasRecords)
+        {
+            var stopped = await controller.StopAsync(root, cancellationToken);
+            if (!stopped.Success)
+            {
+                state.RecordRestartAttempt(false, stopped.Message);
+                return;
+            }
+        }
         var startResult = await controller.StartAsync(root, secret, cancellationToken);
         state.RecordRestartAttempt(startResult.Success, startResult.Message);
     }
@@ -206,6 +223,7 @@ static async Task ServeControlPipe(
     ControllerState state,
     string? runtimeRoot,
     string? secretFilePath,
+    SemaphoreSlim runtimeGate,
     CancellationToken cancellationToken)
 {
     while (!cancellationToken.IsCancellationRequested)
@@ -218,23 +236,35 @@ static async Task ServeControlPipe(
 
             while (server.IsConnected && !cancellationToken.IsCancellationRequested)
             {
-                var request = await ReadFramedMessageAsync(server, cancellationToken);
+                using var frame = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                frame.CancelAfter(TimeSpan.FromSeconds(5));
+                using var request = await ReadFramedMessageAsync(server, frame.Token);
                 if (request is null)
                 {
                     break;
                 }
 
                 var command = ExtractCommand(request);
-                object? data = command switch
+                var usesRuntime = command is "inspect" or "start" or "stop" or "restart";
+                if (usesRuntime) await runtimeGate.WaitAsync(cancellationToken);
+                object? data;
+                try
                 {
-                    "ping" => new { pong = true },
-                    "state" or "get_state" => state.CurrentSnapshot,
-                    "inspect" => await HandleInspectAsync(controller, runtimeRoot, cancellationToken),
-                    "start" => await HandleStartAsync(controller, state, runtimeRoot, secretFilePath, request, cancellationToken),
-                    "stop" => await HandleStopAsync(controller, state, runtimeRoot, request, cancellationToken),
-                    "restart" => await HandleRestartAsync(controller, state, runtimeRoot, secretFilePath, request, cancellationToken),
-                    _ => null
-                };
+                    data = command switch
+                    {
+                        "ping" => new { pong = true },
+                        "state" or "get_state" => state.CurrentSnapshot,
+                        "inspect" => await HandleInspectAsync(controller, runtimeRoot, cancellationToken),
+                        "start" => await HandleStartAsync(controller, state, runtimeRoot, secretFilePath, request, cancellationToken),
+                        "stop" => await HandleStopAsync(controller, state, runtimeRoot, request, cancellationToken),
+                        "restart" => await HandleRestartAsync(controller, state, runtimeRoot, secretFilePath, request, cancellationToken),
+                        _ => null
+                    };
+                }
+                finally
+                {
+                    if (usesRuntime) runtimeGate.Release();
+                }
 
                 var ok = data is not null;
                 var response = new
@@ -244,10 +274,12 @@ static async Task ServeControlPipe(
                     data,
                     error = ok ? null : $"Unknown command '{command}'."
                 };
-                await WriteFramedMessageAsync(server, response, cancellationToken);
+                using var reply = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                reply.CancelAfter(TimeSpan.FromSeconds(5));
+                await WriteFramedMessageAsync(server, response, reply.Token);
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             break;
         }
@@ -288,6 +320,7 @@ static async Task<object> HandleStartAsync(
     CancellationToken cancellationToken)
 {
     var root = ResolveRuntimeRoot(runtimeRoot, request);
+    state.ClearRestartBackoff();
     var secret = ResolveSecretFilePath(secretFilePath, request);
     if (string.IsNullOrEmpty(secret))
     {
@@ -306,6 +339,7 @@ static async Task<object> HandleStopAsync(
     CancellationToken cancellationToken)
 {
     var root = ResolveRuntimeRoot(runtimeRoot, request);
+    state.ClearRestartBackoff();
     var result = await controller.StopAsync(root, cancellationToken);
     return new { success = result.Success, message = result.Message, technicalDetails = result.TechnicalDetails };
 }
@@ -319,16 +353,17 @@ static async Task<object> HandleRestartAsync(
     CancellationToken cancellationToken)
 {
     var root = ResolveRuntimeRoot(runtimeRoot, request);
-    var stopResult = await controller.StopAsync(root, cancellationToken);
-    if (!stopResult.Success)
-    {
-        return new { success = false, message = stopResult.Message, technicalDetails = stopResult.TechnicalDetails };
-    }
-
+    state.ClearRestartBackoff();
     var secret = ResolveSecretFilePath(secretFilePath, request);
     if (string.IsNullOrEmpty(secret))
     {
         return new { success = false, message = "Secret file path is not configured.", technicalDetails = "no-secret-file" };
+    }
+
+    var stopResult = await controller.StopAsync(root, cancellationToken);
+    if (!stopResult.Success)
+    {
+        return new { success = false, message = stopResult.Message, technicalDetails = stopResult.TechnicalDetails };
     }
 
     var startResult = await controller.StartAsync(root, secret, cancellationToken);
@@ -566,6 +601,11 @@ sealed class ControllerState
     private int _restartAttempts;
     private readonly TimeSpan _restartBackoff = TimeSpan.FromSeconds(30);
     public const int MaxRestartAttempts = 4;
+
+    public bool RecoveryPending
+    {
+        get { lock (_gate) { return _restartAttempts > 0; } }
+    }
 
     public bool RestartExhausted
     {

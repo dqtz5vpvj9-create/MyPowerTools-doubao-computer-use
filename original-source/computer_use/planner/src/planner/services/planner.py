@@ -275,7 +275,7 @@ class Planner(object):
                 coordinate_transform = None
                 conversion_error = None
                 for model_attempt in range(1, 4):
-                    response = self.model_client.process_screenshot_and_update_history_messages(image_base64)
+                    response = await self.model_client.process_screenshot_and_update_history_messages(image_base64)
                     summary, action = self.model_action_adaptor.parse_summary_and_action_from_model_response(response)
                     conversion_error = None
                     self.logger.info(

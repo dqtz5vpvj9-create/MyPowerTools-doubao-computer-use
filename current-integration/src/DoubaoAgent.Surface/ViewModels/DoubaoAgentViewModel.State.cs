@@ -19,12 +19,6 @@ public sealed partial class DoubaoAgentViewModel
         }
         var selectedName = SelectedModel?.Name;
         _snapshot = snapshot;
-        if (!snapshot.IsRefreshing && !snapshot.RuntimeSecurity.IsSafe)
-        {
-            _autoStartEnabled = false;
-            _service.Session.AutoStartEnabled = false;
-            OnPropertyChanged(nameof(AutoStartEnabled));
-        }
         SelectedModel = snapshot.Models.FirstOrDefault(model => model.Name == selectedName)
             ?? snapshot.Models.FirstOrDefault(model =>
                 string.Equals(model.Name, DoubaoAgentToolService.PreferredDefaultModelName, StringComparison.OrdinalIgnoreCase))
@@ -161,7 +155,6 @@ public sealed partial class DoubaoAgentViewModel
     {
         if (!RuntimeSecurity.IsSafe)
         {
-            AutoStartEnabled = false;
             HasActionError = true;
             ActionMessage = $"无法读取本机服务端口状态：{RuntimeSecurity.Detail}";
             return false;

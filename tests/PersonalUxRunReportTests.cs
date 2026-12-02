@@ -6,6 +6,24 @@ namespace PersonalUx.Tests;
 public sealed class PersonalUxRunReportTests
 {
     [Fact]
+    public void Unverified_snapshot_preserves_preference_and_blocks_task_execution()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            using var service = new DoubaoAgentToolService(runtimeRoot: root.FullName,
+                settingsFilePath: Path.Combine(root.FullName, "settings.json"), secretFilePath: Path.Combine(root.FullName, "secret"));
+            service.Session.AutoStartEnabled = true;
+            var snapshot = service.CurrentSnapshot with { Security = DoubaoRuntimeSecurityState.Unverified(), IsRefreshing = false };
+            using var model = new DoubaoAgent.Surface.ViewModels.DoubaoAgentViewModel(snapshot, service);
+            Assert.False(model.CanRunTask);
+            Assert.True(model.AutoStartEnabled);
+            Assert.True(service.Session.AutoStartEnabled);
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
     public void Report_keeps_more_than_the_ui_window_in_chronological_order_and_uses_submitted_context()
     {
         var report = new DoubaoRunReport();
@@ -34,6 +52,35 @@ public sealed class PersonalUxRunReportTests
         Assert.Equal(0, report.EventCount);
         Assert.False(report.IsTruncated);
         Assert.DoesNotContain(new string('x', 20), report.CreateText("Ready", "0 seconds"));
+    }
+
+    [Fact]
+    public async Task Terminal_event_finishes_even_when_more_bytes_follow()
+    {
+        using var stream = new MemoryStream("data: [DONE]\n\ndata: unexpected\n\n"u8.ToArray());
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        await DoubaoAgentToolService.ReadTaskEventsAsync(stream,
+            _ => throw new Exception("Event after terminal marker"), deadline, TimeSpan.FromMinutes(2));
+    }
+
+    [Fact]
+    public async Task Transport_comments_do_not_extend_task_progress_deadline()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(250));
+        using var stream = new CommentStream();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            DoubaoAgentToolService.ReadTaskEventsAsync(stream, _ => Task.CompletedTask, deadline, TimeSpan.FromMinutes(2))
+                .WaitAsync(TimeSpan.FromSeconds(3)));
+    }
+
+    private sealed class CommentStream : MemoryStream
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(10, cancellationToken);
+            ": ping\n\n"u8.CopyTo(buffer.Span);
+            return 8;
+        }
     }
 
     private static DoubaoAgentTaskEvent Event(string detail) => new(

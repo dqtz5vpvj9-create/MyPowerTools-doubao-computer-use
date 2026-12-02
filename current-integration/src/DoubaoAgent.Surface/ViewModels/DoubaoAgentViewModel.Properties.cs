@@ -10,10 +10,6 @@ public sealed partial class DoubaoAgentViewModel
         get => _autoStartEnabled;
         set
         {
-            if (value && !RuntimeSecurity.IsSafe)
-            {
-                value = false;
-            }
             if (SetProperty(ref _autoStartEnabled, value))
             {
                 _service.Session.AutoStartEnabled = value;

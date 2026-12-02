@@ -205,10 +205,6 @@ public sealed partial class DoubaoAgentToolService : IDisposable
                 controller.OwnedProcesses.Any(process => process.IsValidated),
                 controller.SecurityDetail,
                 controller.OwnedProcesses);
-            if (!security.IsSafe)
-            {
-                Session.AutoStartEnabled = false;
-            }
 
             var services = new[]
             {
@@ -276,10 +272,6 @@ public sealed partial class DoubaoAgentToolService : IDisposable
     private async Task PublishSecurityAsync(Task<DoubaoRuntimeSecurityState> securityTask)
     {
         var security = await securityTask.ConfigureAwait(false);
-        if (!security.IsSafe)
-        {
-            Session.AutoStartEnabled = false;
-        }
         PublishSnapshot(snapshot => snapshot with
         {
             Security = security,
@@ -520,39 +512,47 @@ public sealed partial class DoubaoAgentToolService : IDisposable
             }
 
             await using var stream = await response.Content.ReadAsStreamAsync(idleTimeout.Token).ConfigureAwait(false);
-            using var reader = new StreamReader(stream, Encoding.UTF8);
-            var payload = new StringBuilder();
-            while (await reader.ReadLineAsync(idleTimeout.Token).ConfigureAwait(false) is { } line)
-            {
-                idleTimeout.CancelAfter(idleLimit);
-                if (line.Length == 0)
-                {
-                    if (payload.Length > 0)
-                    {
-                        await DispatchTaskEventAsync(payload.ToString(), onEvent).ConfigureAwait(false);
-                        payload.Clear();
-                    }
-                    continue;
-                }
-
-                if (line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (payload.Length > 0)
-                    {
-                        payload.AppendLine();
-                    }
-                    payload.Append(line[5..].TrimStart());
-                }
-            }
-
-            if (payload.Length > 0)
-            {
-                await DispatchTaskEventAsync(payload.ToString(), onEvent).ConfigureAwait(false);
-            }
+            await ReadTaskEventsAsync(stream, onEvent, idleTimeout, idleLimit).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && idleTimeout.IsCancellationRequested)
         {
             throw new TimeoutException("Planner 超过两分钟没有响应。");
+        }
+    }
+
+    internal static async Task ReadTaskEventsAsync(Stream stream, Func<DoubaoAgentTaskEvent, Task> onEvent,
+        CancellationTokenSource idleTimeout, TimeSpan idleLimit)
+    {
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        var payload = new StringBuilder();
+        while (await reader.ReadLineAsync(idleTimeout.Token).ConfigureAwait(false) is { } line)
+        {
+            if (line.Length == 0)
+            {
+                if (payload.Length > 0)
+                {
+                    var data = payload.ToString();
+                    if (data == "[DONE]") return;
+                    await DispatchTaskEventAsync(data, onEvent).ConfigureAwait(false);
+                    idleTimeout.CancelAfter(idleLimit);
+                    payload.Clear();
+                }
+                continue;
+            }
+
+            if (line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            {
+                if (payload.Length > 0)
+                {
+                    payload.AppendLine();
+                }
+                payload.Append(line[5..].TrimStart());
+            }
+        }
+
+        if (payload.Length > 0)
+        {
+            await DispatchTaskEventAsync(payload.ToString(), onEvent).ConfigureAwait(false);
         }
     }
 

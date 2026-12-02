@@ -25,5 +25,6 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="MyPowerTools.Tests" />
+    <InternalsVisibleTo Include="PersonalUx.Tests" />
   </ItemGroup>
 </Project>

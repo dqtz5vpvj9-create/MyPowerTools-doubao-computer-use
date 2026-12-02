@@ -15,6 +15,7 @@ Main application entry point for the Planner service.
 This file contains the FastAPI application setup and routes.
 """
 
+import asyncio
 import json
 import os
 import uuid
@@ -22,7 +23,7 @@ import uuid
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
-from openai import OpenAI
+from openai import AsyncOpenAI
 from typing import AsyncGenerator
 from mcp import ClientSession
 from mcp.client.sse import sse_client
@@ -114,7 +115,7 @@ async def api_run_task(request: Request):
 async def handle_task(sandbox_id, task_id, model_name,
                       user_system_prompt, user_prompt) -> AsyncGenerator[str, None]:
     mcp_server_endpoint = get_settings().sandbox.mcp_server_endpoint
-    sandbox_endpoint = ecs_manager.get_tool_server_endpoint(sandbox_id)
+    sandbox_endpoint = await asyncio.to_thread(ecs_manager.get_tool_server_endpoint, sandbox_id)
     async with sse_client(url=mcp_server_endpoint,headers={"Authorization": get_settings().planner.auth_api_key}) as streams:
         async with ClientSession(*streams) as mcp_session:
             await mcp_session.initialize()
@@ -124,10 +125,10 @@ async def handle_task(sandbox_id, task_id, model_name,
             api_key = model_config.api_key or os.getenv("ARK_API_KEY")
             if not api_key:
                 raise ValueError("ARK_API_KEY is required")
-            ai_client = OpenAI(api_key=api_key, base_url=model_config.base_url)
-            model_client = ChatModelClient(ai_client=ai_client, model_name=model_name)
-            model_client.setup_prompt(MODEL_SYSTEM_PROMPT_MAP.get(model_name), user_system_prompt, user_prompt)
-            planner = Planner(model_client, mcp_session, task_id, sandbox_endpoint)
-            async for msg in planner.run_task():
-                logger.debug("response: %s", msg)
-                yield msg
+            async with AsyncOpenAI(api_key=api_key, base_url=model_config.base_url) as ai_client:
+                model_client = ChatModelClient(ai_client=ai_client, model_name=model_name)
+                model_client.setup_prompt(MODEL_SYSTEM_PROMPT_MAP.get(model_name), user_system_prompt, user_prompt)
+                planner = Planner(model_client, mcp_session, task_id, sandbox_endpoint)
+                async for msg in planner.run_task():
+                    logger.debug("response: %s", msg)
+                    yield msg
