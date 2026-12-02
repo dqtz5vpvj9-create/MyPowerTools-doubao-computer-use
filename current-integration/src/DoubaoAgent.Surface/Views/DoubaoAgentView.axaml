@@ -41,10 +41,10 @@
           <StackPanel Grid.Column="1"
                       Spacing="{DynamicResource MptSpacingXs}"
                       VerticalAlignment="Center">
-            <TextBlock Classes="MptPageTitle"
+            <TextBlock Classes="MptPageTitle" TextWrapping="Wrap"
                        Text="豆包 Computer Use" />
             <TextBlock Classes="MptPageSubtitle"
-                       Text="用自然语言交给豆包视觉代理执行本机电脑任务" />
+                       TextWrapping="Wrap" Text="用自然语言交给豆包视觉代理执行本机电脑任务" />
           </StackPanel>
         </Grid>
         <controls:MptButton Grid.Column="1"
@@ -55,11 +55,11 @@
 
       <Border Classes="MptCard"
               Padding="{DynamicResource MptCompactPadding}">
-        <Grid ColumnDefinitions="Auto,*,Auto"
-              ColumnSpacing="14"
+        <Grid RowDefinitions="Auto,Auto,Auto"
+              RowSpacing="{DynamicResource MptSpacingXs}"
               MinHeight="40">
-          <StackPanel Orientation="Horizontal"
-                      Spacing="{DynamicResource MptSpacingS}"
+          <WrapPanel Orientation="Horizontal"
+                     ItemSpacing="{DynamicResource MptSpacingS}"
                       VerticalAlignment="Center">
             <TextBlock Text="{Binding RuntimeStatusText}"
                        FontWeight="SemiBold"
@@ -71,19 +71,18 @@
               <TextBlock Classes="MptMeta"
                          Text="{Binding ServiceSummary}" />
             </Border>
-          </StackPanel>
-          <StackPanel Grid.Column="1"
+          </WrapPanel>
+          <StackPanel Grid.Row="1"
                       Spacing="{DynamicResource MptSpacingXs}"
                       VerticalAlignment="Center">
             <TextBlock Classes="MptMeta"
                        Text="{Binding RuntimeStatusDetail}"
-                       TextTrimming="CharacterEllipsis"
-                       ToolTip.Tip="{Binding RuntimeStatusDetail}" />
+                       TextWrapping="Wrap" />
             <TextBlock Classes="MptMeta"
                        Text="{Binding RuntimeStartedText}"
                        TextTrimming="CharacterEllipsis" />
           </StackPanel>
-          <WrapPanel Grid.Column="2"
+          <WrapPanel Grid.Row="2"
                      Orientation="Horizontal"
                      VerticalAlignment="Center">
             <controls:MptButton Classes="MptPrimaryButton"

@@ -28,9 +28,9 @@ public sealed partial class DoubaoAgentView : UserControl
         {
             await CopyReportAsync();
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            (DataContext as DoubaoAgentViewModel)?.SetRunReportFeedback($"复制失败：{ex.Message}");
+            (DataContext as DoubaoAgentViewModel)?.SetRunReportFeedback("未能复制任务记录，请重试或导出到文件。");
         }
     }
 
@@ -53,9 +53,9 @@ public sealed partial class DoubaoAgentView : UserControl
             await ClipboardExtensions.SetTextAsync(clipboard, report);
             vm.SetRunReportFeedback("任务记录已复制（事件文本最多保留约 419 万字符；超出部分会标注截断）。");
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            vm.SetRunReportFeedback($"复制失败：{ex.Message}");
+            vm.SetRunReportFeedback("未能复制任务记录，请重试或导出到文件。");
         }
     }
 
@@ -65,9 +65,9 @@ public sealed partial class DoubaoAgentView : UserControl
         {
             await ExportReportAsync();
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            (DataContext as DoubaoAgentViewModel)?.SetRunReportFeedback($"导出失败：{ex.Message}");
+            (DataContext as DoubaoAgentViewModel)?.SetRunReportFeedback("未能导出任务记录，请选择可写的位置后重试。");
         }
     }
 
@@ -110,9 +110,9 @@ public sealed partial class DoubaoAgentView : UserControl
             await writer.FlushAsync();
             vm.SetRunReportFeedback($"任务记录已导出：{file.Name}");
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            vm.SetRunReportFeedback($"导出失败：{ex.Message}");
+            vm.SetRunReportFeedback("未能导出任务记录，请选择可写的位置后重试。");
         }
     }
 

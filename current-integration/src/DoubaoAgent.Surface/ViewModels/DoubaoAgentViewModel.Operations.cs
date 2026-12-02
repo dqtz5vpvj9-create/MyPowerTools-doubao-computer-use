@@ -155,13 +155,13 @@ public sealed partial class DoubaoAgentViewModel
             ActionMessage = "任务流已完成";
             await AddTraceOnUiAsync(CreateMessageEvent("stream_closed", "任务流已完成", "Planner 已关闭本次任务事件流。"));
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (_taskCancellation?.IsCancellationRequested == true)
         {
             ActionMessage = "任务已停止";
             await AddTraceOnUiAsync(CreateMessageEvent(
                 "stream_stopped",
                 "任务已停止",
-                "已停止接收并执行后续动作。"));
+                "已停止接收任务事件。请确认桌面上的任务状态。"));
         }
         catch (Exception ex)
         {
@@ -388,9 +388,13 @@ public sealed partial class DoubaoAgentViewModel
 
     private static string LocalizeError(Exception ex) => ex switch
     {
+        ArgumentException { ParamName: nameof(DoubaoAgentTaskRequest.Instruction) } => "任务描述需要包含 1 到 10000 个字符。",
+        ArgumentException { ParamName: nameof(DoubaoAgentTaskRequest.ModelName) } => "请选择可用模型。",
+        ArgumentException { ParamName: nameof(DoubaoAgentTaskRequest.SystemPrompt) } => "系统提示词不能超过 20000 个字符。",
+        HttpRequestException { StatusCode: { } status } => $"服务返回 HTTP {(int)status}，请检查模型配置与服务状态。",
         HttpRequestException => "无法连接到运行时服务，请检查服务是否已启动。",
-        TimeoutException or TaskCanceledException => "操作超时，请重试。",
-        _ when ex.Message.Contains("refused") => "运行时服务拒绝连接。",
-        _ => ex.Message
+        TimeoutException or TaskCanceledException => "等待响应超时，请检查服务和任务状态。",
+        UnauthorizedAccessException => "没有访问权限，请检查当前用户的权限。",
+        _ => "操作未完成，请刷新运行时状态后重试。"
     };
 }

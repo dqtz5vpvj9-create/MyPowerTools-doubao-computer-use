@@ -238,10 +238,10 @@ public sealed partial class DoubaoAgentToolService : IDisposable
             PublishSnapshot(snapshot => snapshot with { IsRefreshing = false });
             throw;
         }
-        catch (Exception exception)
+        catch (Exception)
         {
             var security = DoubaoRuntimeSecurityState.Unverified(
-                $"豆包 Controller Service Unit 不可用：{exception.Message}");
+                "无法读取豆包控制服务状态，请检查本机服务管理器。");
             return PublishSnapshot(snapshot => snapshot with
             {
                 RuntimeInstalled = RuntimeFilesAvailable(),
@@ -474,17 +474,17 @@ public sealed partial class DoubaoAgentToolService : IDisposable
         var prompt = request.Instruction.Trim();
         if (prompt.Length is 0 or > 10_000)
         {
-            throw new ArgumentException("任务描述需要包含 1 到 10000 个字符。", nameof(request));
+            throw new ArgumentException("任务描述需要包含 1 到 10000 个字符。", nameof(request.Instruction));
         }
 
         if (string.IsNullOrWhiteSpace(request.ModelName) || request.ModelName.Length > 200)
         {
-            throw new ArgumentException("请选择可用模型。", nameof(request));
+            throw new ArgumentException("请选择可用模型。", nameof(request.ModelName));
         }
 
         if (request.SystemPrompt.Length > 20_000)
         {
-            throw new ArgumentException("系统提示词不能超过 20000 个字符。", nameof(request));
+            throw new ArgumentException("系统提示词不能超过 20000 个字符。", nameof(request.SystemPrompt));
         }
 
         using var message = new HttpRequestMessage(HttpMethod.Post, new Uri(_planner, "/run/task"))
@@ -497,52 +497,62 @@ public sealed partial class DoubaoAgentToolService : IDisposable
             })
         };
         message.Headers.Accept.ParseAdd("text/event-stream");
-        using var response = await _httpClient.SendAsync(
-            message,
-            HttpCompletionOption.ResponseHeadersRead,
-            cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
+        var idleLimit = TimeSpan.FromMinutes(2);
+        using var idleTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        idleTimeout.CancelAfter(idleLimit);
+        try
         {
-            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            throw new InvalidOperationException(UserFacingHttpFailure("Planner", response.StatusCode, body));
-        }
-
-        if (!string.Equals(
-                response.Content.Headers.ContentType?.MediaType,
-                "text/event-stream",
-                StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException("Planner 未返回受支持的事件流响应。");
-        }
-
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        using var reader = new StreamReader(stream, Encoding.UTF8);
-        var payload = new StringBuilder();
-        while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
-        {
-            if (line.Length == 0)
+            using var response = await _httpClient.SendAsync(
+                message,
+                HttpCompletionOption.ResponseHeadersRead,
+                idleTimeout.Token).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
             {
-                if (payload.Length > 0)
-                {
-                    await DispatchTaskEventAsync(payload.ToString(), onEvent).ConfigureAwait(false);
-                    payload.Clear();
-                }
-                continue;
+                throw new HttpRequestException("Planner 拒绝了任务请求。", null, response.StatusCode);
             }
 
-            if (line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(
+                    response.Content.Headers.ContentType?.MediaType,
+                    "text/event-stream",
+                    StringComparison.OrdinalIgnoreCase))
             {
-                if (payload.Length > 0)
+                throw new InvalidOperationException("Planner 未返回受支持的事件流响应。");
+            }
+
+            await using var stream = await response.Content.ReadAsStreamAsync(idleTimeout.Token).ConfigureAwait(false);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            var payload = new StringBuilder();
+            while (await reader.ReadLineAsync(idleTimeout.Token).ConfigureAwait(false) is { } line)
+            {
+                idleTimeout.CancelAfter(idleLimit);
+                if (line.Length == 0)
                 {
-                    payload.AppendLine();
+                    if (payload.Length > 0)
+                    {
+                        await DispatchTaskEventAsync(payload.ToString(), onEvent).ConfigureAwait(false);
+                        payload.Clear();
+                    }
+                    continue;
                 }
-                payload.Append(line[5..].TrimStart());
+
+                if (line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (payload.Length > 0)
+                    {
+                        payload.AppendLine();
+                    }
+                    payload.Append(line[5..].TrimStart());
+                }
+            }
+
+            if (payload.Length > 0)
+            {
+                await DispatchTaskEventAsync(payload.ToString(), onEvent).ConfigureAwait(false);
             }
         }
-
-        if (payload.Length > 0)
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && idleTimeout.IsCancellationRequested)
         {
-            await DispatchTaskEventAsync(payload.ToString(), onEvent).ConfigureAwait(false);
+            throw new TimeoutException("Planner 超过两分钟没有响应。");
         }
     }
 
@@ -952,9 +962,9 @@ public sealed partial class DoubaoAgentToolService : IDisposable
         {
             root = JsonNode.Parse(body) as JsonObject;
         }
-        catch (JsonException ex)
+        catch (JsonException)
         {
-            detail = $"Tool Server 返回了无效 JSON：{ex.Message}";
+            detail = "Tool Server 返回的数据格式无效，请检查服务版本。";
             return false;
         }
 
